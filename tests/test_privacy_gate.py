@@ -1,10 +1,15 @@
 """Unit tests for oss-privacy-gate."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import privacy_gate
 
@@ -14,14 +19,14 @@ class PrivacyGateTests(unittest.TestCase):
         samples = [
             ("token = '" + "ghp_" + "1234567890abcdefghij1234567890abcd" + "'", "secret.github_token"),
             ("key = '" + "sk-ant-" + "api03-abcdefghijklmnopqrstuvwxyz123456" + "'", "secret.anthropic_key"),
-            ("host = '192.168.1.42'", "network.lan_ipv4"),
-            ("tailscale = '100.100.50.12'", "network.tailscale_ip"),
-            ("fqdn = 'box.tail1234a.ts.net'", "network.tailscale_fqdn"),
-            ("email = 'real.person@gmail.com'", "personal.email"),
-            (r"win = 'C:\Users\johndoe\Projects\secret'", "personal.home_path"),
-            ("win_json = 'C:\\\\Users\\\\johndoe\\\\Projects\\\\secret'", "personal.home_path"),
-            ("mac = '/Users/johndoe/workspace/app'", "personal.home_path"),
-            ("linux = '/home/deploybot/secrets'", "personal.home_path"),
+            (".".join(map(str, (192, 168, 1, 42))), "network.lan_ipv4"),
+            (".".join(map(str, (100, 100, 50, 12))), "network.tailscale_ip"),
+            (".".join(("box", "tail1234a", "ts", "net")), "network.tailscale_fqdn"),
+            ("fixture@" + "mail.invalid", "personal.email"),
+            (r"C:\Users" + r"\fixture\project", "personal.home_path"),
+            (json.dumps(r"C:\Users" + r"\fixture\project"), "personal.home_path"),
+            ("/Users/" + "fixture/workspace", "personal.home_path"),
+            ("/home/" + "fixture/workspace", "personal.home_path"),
         ]
         for text, expected in samples:
             with self.subTest(expected=expected):
@@ -58,9 +63,107 @@ class PrivacyGateTests(unittest.TestCase):
 
     def test_inline_allow_skips_line(self) -> None:
         self.assertEqual(
-            privacy_gate.scan_text("lan = '192.168.1.10'  # privacy-gate: allow", "doc.py"),
+            privacy_gate.scan_text("fixture@" + "mail.invalid  # privacy-gate: allow", "doc.py"),
             [],
         )
+
+    def test_scanner_can_scan_its_own_sources_and_fixtures(self) -> None:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        for path in (root / "privacy_gate.py", pathlib.Path(__file__)):
+            self.assertEqual(privacy_gate.scan_file(path), [])
+
+    def test_missing_inputs_and_invalid_config_never_report_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=True):
+            root = pathlib.Path(td)
+            missing = str(root / "absent")
+            bad = root / "bad.json"
+            bad.write_text('{"rules": [{"id": "test", "pattern": "["}]}', encoding="utf-8")
+            for args in ([missing], [td, missing], [td, "--terms-file", missing],
+                         [td, "--config", missing], [td, "--config", str(bad)]):
+                with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(privacy_gate.main([*args, "--json"]), 1)
+                    self.assertFalse(json.loads(out.getvalue())["clean"])
+                    self.assertNotIn(td, out.getvalue())
+            for rule in ({"id": [], "pattern": "x"}, {"id": "personal.email", "pattern": "x"}):
+                bad.write_text(json.dumps({"rules": [rule]}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    privacy_gate.load_config_rules(bad)
+
+    def test_sensitive_filename_is_blocked_and_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=True):
+            file = pathlib.Path(td) / ("fixture@" + "mail.invalid.txt")
+            file.write_text("ordinary text", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(privacy_gate.main([td, "--json"]), 2)
+            self.assertNotIn(file.name, out.getvalue())
+            self.assertTrue(json.loads(out.getvalue())["findings"])
+
+    def test_utf16_text_and_case_insensitive_windows_home(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "notes.txt"
+            path.write_text("first\nc:/users/" + "fixture/app", encoding="utf-16")
+            self.assertEqual([(f.line, f.rule_id) for f in privacy_gate.scan_file(path)],
+                             [(2, "personal.home_path")])
+
+
+class GitGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        self.path = self.root / "sample file.txt"
+        env = patch.dict(os.environ, {
+            "GIT_AUTHOR_NAME": "Demo", "GIT_COMMITTER_NAME": "Demo",
+            "GIT_AUTHOR_EMAIL": "demo@example.org", "GIT_COMMITTER_EMAIL": "demo@example.org",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.git("init", "-q")
+        self.git("commit", "--allow-empty", "-qm", "base")
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+    def test_staged_scans_added_plus_lines_and_ignores_worktree(self) -> None:
+        self.path.write_text("ok\n++ b/fixture@" + "mail.invalid\n", encoding="utf-8")
+        self.git("add", "--", self.path.name)
+        self.path.write_text("clean\n", encoding="utf-8")
+        hits = privacy_gate.scan_git_diff(self.root, ["--cached"])
+        self.assertEqual([(f.path, f.line, f.rule_id) for f in hits],
+                         [(self.path.name, 2, "personal.email")])
+
+    def test_outgoing_history_checks_identity_message_and_reverted_content(self) -> None:
+        private_email = "fixture@" + "mail.invalid"
+        self.path.write_text(private_email, encoding="utf-8")
+        self.git("add", "--", self.path.name)
+        with patch.dict(os.environ, {"GIT_AUTHOR_EMAIL": private_email,
+                                    "GIT_COMMITTER_EMAIL": private_email}):
+            self.git("commit", "-qm", "Message " + private_email)
+        self.path.write_text("ok", encoding="utf-8")
+        self.git("commit", "-qm", "remove fixture", "--", self.path.name)
+        hits = privacy_gate.scan_git_diff(self.root, ["HEAD~2..HEAD"])
+        self.assertEqual([f.rule_id for f in hits].count("personal.email"), 4)
+        self.assertNotIn(private_email, repr(hits))
+        self.assertEqual(privacy_gate.scan_git_diff(self.root, ["HEAD~1..HEAD"]), [])
+
+    def test_empty_and_deletion_commits_still_have_metadata(self) -> None:
+        self.path.write_text("ok", encoding="utf-8")
+        self.git("add", "--", self.path.name)
+        self.git("commit", "-qm", "add file")
+        self.git("commit", "--allow-empty", "-qm", "fixture@" + "mail.invalid")
+        self.path.unlink()
+        self.git("commit", "-qm", "fixture@" + "mail.invalid", "--", self.path.name)
+        hits = privacy_gate.scan_git_diff(self.root, ["HEAD~2..HEAD"])
+        self.assertEqual([f.rule_id for f in hits], ["personal.email", "personal.email"])
+
+    def test_root_metadata_and_staged_identity(self) -> None:
+        with patch.dict(os.environ, {"GIT_COMMITTER_EMAIL": "demo@" + "mail.invalid"}):
+            hits = privacy_gate.scan_git_diff(self.root, ["--cached"])
+            self.assertEqual([f.rule_id for f in hits], ["personal.email"])
+        self.git("commit", "--allow-empty", "-qm", "fixture@" + "mail.invalid")
+        hits = privacy_gate.scan_git_diff(self.root, ["--history"])
+        self.assertEqual([f.rule_id for f in hits], ["personal.email"])
 
 
 if __name__ == "__main__":

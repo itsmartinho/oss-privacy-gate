@@ -2,7 +2,7 @@
 
 Zero-dependency Python **pre-publish & pre-PR privacy firewall** for developers and AI coding agents.
 
-Unlike secret-only scanners, `oss-privacy-gate` blocks both leaked credentials **and** personal/employer/client/network identifiers across directories, staged Git commits, PR diff ranges (`upstream/main..HEAD`), and draft PR/issue bodies (`--text`) — while **never printing raw matched secrets**.
+Check your files, Git history and draft messages for credentials and private identifiers before sharing them. Findings include the rule and location. The scanner omits matched text and redacts paths that trigger a rule.
 
 ## What It Blocks Out of the Box
 - **Secrets & tokens:** Private key headers, GitHub/Google/Anthropic/OpenAI/AWS/Slack tokens, JWTs, Discord webhooks, RTSP/HTTP embedded credentials.
@@ -16,10 +16,13 @@ Unlike secret-only scanners, `oss-privacy-gate` blocks both leaked credentials *
 # Scan a clean-room repository directory before `git init` or publishing
 python3 privacy_gate.py ./my-public-repo
 
-# Scan staged Git additions before committing
+# Check staged additions and the effective Git author and committer
 python3 privacy_gate.py --staged --repo .
 
-# Scan an upstream fork PR diff before pushing
+# Check a new repository before its first push (requires full history)
+python3 privacy_gate.py --history --repo .
+
+# Check every outgoing commit on a fork before pushing
 python3 privacy_gate.py --git-range upstream/main..HEAD --repo ./my-fork
 
 # Scan a draft GitHub PR or issue body from stdin
@@ -29,12 +32,20 @@ cat pr-body.md | python3 privacy_gate.py --text
 python3 privacy_gate.py --terms-file ~/.config/privacy-terms.txt --staged
 ```
 
-Exit code `0` = clean (`PRIVACY GATE: PASS`), exit code `2` = blocked. Add `# privacy-gate: allow` on a line to explicitly exempt an intentional synthetic fixture.
+Proceed only on exit code `0`. Code `1` means the scan could not finish, for example because a path, requested denylist or Git revision was unavailable. Code `2` indicates findings or a usage error. Use `--json` for machine-readable findings.
+
+## What each scan covers
+
+- Directory scans check relative filenames and text files, including UTF-16 and UTF-32 with a byte order mark. The scanner skips common build and cache directories, checks symlink targets as text and skips binary content. Review binary assets separately.
+- `--staged` reads the Git index. Run a history check after committing to cover the actual author, committer and message, including any overrides.
+- `--git-range BASE..TIP` checks commits reachable from `TIP` but absent from `BASE`. It checks each commit's metadata and added lines against its first parent, including content removed later. Use `--history` only when all history reachable from `HEAD` is yours to check.
+- `# privacy-gate: allow` exempts a source line containing a deliberate fixture. It has no effect on filenames, commit metadata or `--text`. Review exemptions before publishing.
 
 ## Testing
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 privacy_gate.py .
 ```
 
 ## License

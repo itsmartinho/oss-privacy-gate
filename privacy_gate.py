@@ -10,17 +10,21 @@ file path, line number, rule ID, severity, and description.
 Usage:
     python3 privacy_gate.py <path> [<path> ...]
     python3 privacy_gate.py --staged [--repo <dir>]
+    python3 privacy_gate.py --history [--repo <dir>]
     python3 privacy_gate.py --git-range upstream/main..HEAD [--repo <dir>]
     python3 privacy_gate.py --text   (reads draft PR/issue body from stdin)
 
 Exit codes:
-    0  Clean (safe to publish / submit)
+    0  Completed with no matches
+    1  Incomplete scan (input, config, or Git error)
     2  Blocked (one or more privacy/secret violations found)
 """
 from __future__ import annotations
 
 import argparse
+import codecs
 import dataclasses
+import difflib
 import json
 import os
 import pathlib
@@ -41,15 +45,9 @@ SKIP_DIRS = {
     ".mypy_cache",
     ".ruff_cache",
 }
-BINARY_EXTS = {
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2",
-    ".ttf", ".otf", ".onnx", ".sqlite", ".db", ".zip", ".tgz", ".gz",
-    ".pdf", ".psd", ".ai", ".indd", ".exe", ".dll", ".pyd", ".so",
-}
 
 # Documentation-safe RFC 2606 / RFC 5737 / placeholder values allowed in public docs & tests
 SAFE_EMAIL_DOMAINS = ("example.com", "example.org", "example.net", "users.noreply.github.com")
-SAFE_IPS = ("192.0.2.", "198.51.100.", "203.0.113.", "127.0.0.1", "0.0.0.0")
 SAFE_HOME_USERS = {"user", "username", "example", "demo", "runner", "vscode", "app", "alice", "bob"}
 
 
@@ -99,7 +97,7 @@ BUILTIN_RULES: tuple[Rule, ...] = (
     # --- Personal identity & local workstation paths ---
     Rule("personal.email", "personal", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
          "Email address (use @example.com or GitHub noreply in public docs)"),
-    Rule("personal.home_path", "personal", re.compile(r"(?:[A-Za-z]:[\\/]+Users[\\/]+([A-Za-z0-9._-]+)|/(?:Users|home)/([A-Za-z0-9._-]+)(?=/|\b))"),
+    Rule("personal.home_path", "personal", re.compile(r"(?:[A-Za-z]:[\\/]+Users[\\/]+([A-Za-z0-9._-]+)|/(?:Users|home)/([A-Za-z0-9._-]+)(?=/|\b))", re.I),
          "Local workstation/server home directory path"),
 )
 
@@ -115,12 +113,10 @@ class Finding:
 
 def load_terms_file(path: pathlib.Path, *, prefix: str = "custom.term") -> list[Rule]:
     """Load newline-separated literal private terms (employers, clients, domains, hosts)."""
-    if not path.is_file():
-        return []
     out: list[Rule] = []
     seen: set[str] = set()
     idx = 0
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
         term = raw.strip()
         if not term or term.startswith("#") or term.lower() in seen:
             continue
@@ -139,15 +135,22 @@ def load_terms_file(path: pathlib.Path, *, prefix: str = "custom.term") -> list[
 
 def load_config_rules(path: pathlib.Path) -> list[Rule]:
     """Load custom regex rules and literal terms from a local JSON config file."""
-    if not path.is_file():
-        return []
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not all(isinstance(data.get(k, []), list) for k in ("terms", "rules")):
+        raise ValueError("Invalid rule config")
     rules: list[Rule] = []
     for idx, term in enumerate(data.get("terms", []), start=1):
-        term = str(term).strip()
+        if not isinstance(term, str):
+            raise ValueError("Expected a text term")
+        term = term.strip()
         if term:
             rules.append(Rule(f"custom.config_term_{idx}", "custom", re.compile(re.escape(term), re.I), "Matched configured private term"))
     for item in data.get("rules", []):
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip()
+                or not isinstance(item.get("pattern"), str) or not item["pattern"]):
+            raise ValueError("Invalid custom rule")
+        if item["id"] in {r.rule_id for r in BUILTIN_RULES}:
+            raise ValueError("Custom rules cannot reuse builtin identifiers")
         flags = re.I if item.get("ignore_case", True) else 0
         rules.append(
             Rule(
@@ -165,8 +168,8 @@ def _is_safe_match(rule: Rule, match: re.Match[str]) -> bool:
     if rule.rule_id == "personal.email":
         low = matched.lower()
         return any(low.endswith("@" + d) or low.endswith("." + d) for d in SAFE_EMAIL_DOMAINS)
-    if rule.rule_id == "network.lan_ipv4":
-        return any(matched.startswith(prefix) for prefix in SAFE_IPS)
+    if rule.rule_id in ("network.lan_ipv4", "network.tailscale_ip"):
+        return any(int(part) > 255 for part in matched.split("."))
     if rule.rule_id == "network.mac_address":
         up = matched.upper().replace("-", ":")
         return up in {"AA:BB:CC:DD:EE:FF", "00:11:22:33:44:55"} or up.startswith("00:00:5E:00:53:")
@@ -176,11 +179,12 @@ def _is_safe_match(rule: Rule, match: re.Match[str]) -> bool:
     return False
 
 
-def scan_text(text: str, source_name: str = "<stdin>", extra_rules: Iterable[Rule] = ()) -> list[Finding]:
+def scan_text(text: str, source_name: str = "<stdin>", extra_rules: Iterable[Rule] = (),
+              *, allow_inline: bool = True) -> list[Finding]:
     all_rules = (*BUILTIN_RULES, *extra_rules)
     findings: list[Finding] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
-        if "privacy-gate: allow" in line:
+        if allow_inline and "privacy-gate: allow" in line:
             continue
         for rule in all_rules:
             for m in rule.pattern.finditer(line):
@@ -199,100 +203,169 @@ def scan_text(text: str, source_name: str = "<stdin>", extra_rules: Iterable[Rul
     return findings
 
 
-def scan_file(path: pathlib.Path, extra_rules: Iterable[Rule] = ()) -> list[Finding]:
-    if path.suffix.lower() in BINARY_EXTS:
-        return []
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return []
+def _decode(raw: bytes) -> str:
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return raw.decode("utf-32")
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16")
     if b"\x00" in raw[:4096]:
-        return []
-    text = raw.decode("utf-8", errors="ignore")
-    return scan_text(text, str(path), extra_rules)
+        return ""  # binary data
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+def _scan_path(name: str, rules: tuple[Rule, ...]) -> tuple[str, list[Finding]]:
+    hits = scan_text(name, "<redacted path>", rules, allow_inline=False)
+    return ("<redacted path>" if hits else name), hits
+
+
+def scan_file(path: pathlib.Path, extra_rules: Iterable[Rule] = (), *, name: str | None = None) -> list[Finding]:
+    rules = tuple(extra_rules)
+    label, hits = _scan_path(name or path.name, rules)
+    if path.is_symlink():
+        text = os.readlink(path)
+    elif not path.is_file():
+        raise OSError("Expected a regular file")
+    else:
+        text = _decode(path.read_bytes())
+    return hits + scan_text(text, label, rules)
+
+
+def _walk_error(exc: OSError) -> None:
+    raise exc
 
 
 def iter_files(targets: list[pathlib.Path]) -> Iterable[pathlib.Path]:
-    for t in targets:
-        if t.is_file():
-            yield t
-        elif t.is_dir():
-            for root, dirs, files in os.walk(t):
-                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-                for fn in sorted(files):
-                    yield pathlib.Path(root) / fn
+    for target in targets:
+        if target.is_symlink() or target.is_file():
+            yield target
+        elif target.is_dir():
+            for root, dirs, files in os.walk(target, onerror=_walk_error):
+                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                for d in dirs[:]:
+                    child = pathlib.Path(root) / d
+                    if child.is_symlink():
+                        dirs.remove(d)
+                        yield child
+                for filename in sorted(files):
+                    yield pathlib.Path(root) / filename
+        else:
+            raise OSError("Missing or unsupported scan target")
+
+
+def _git(repo: pathlib.Path, *args: str) -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, check=True,
+    ).stdout
+
+
+def _scan_changes(repo: pathlib.Path, raw: bytes, rules: tuple[Rule, ...]) -> list[Finding]:
+    """Use NUL-separated paths and exact blob IDs, independent of diff display options."""
+    results: list[Finding] = []
+    fields = raw.strip(b"\0").split(b"\0") if raw else []
+    if len(fields) % 2:
+        raise ValueError("Incomplete Git output")
+    for pos in range(0, len(fields), 2):
+        _, mode, before, after, _ = fields[pos].decode("ascii").split()
+        if mode == "000000":  # deletion
+            continue
+        name, hits = _scan_path(fields[pos + 1].decode("utf-8", "replace"), rules)
+        results.extend(hits)
+        if mode == "160000":  # submodule, no file content in this repository
+            continue
+        new = _decode(_git(repo, "cat-file", "blob", after))
+        additions = scan_text(new, name, rules)
+        if additions and before.strip("0"):
+            old = _decode(_git(repo, "cat-file", "blob", before))
+            matcher = difflib.SequenceMatcher(None, old.splitlines(), new.splitlines())
+            unchanged = {n for _, start, size in matcher.get_matching_blocks()
+                         for n in range(start + 1, start + size + 1)}
+            additions = [f for f in additions if f.line not in unchanged]
+        results.extend(additions)
+    return results
 
 
 def scan_git_diff(repo: pathlib.Path, args: list[str], extra_rules: Iterable[Rule] = ()) -> list[Finding]:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--unified=0", *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or f"git diff exited {proc.returncode}")
+    rules = tuple(extra_rules)
+    options = ("--raw", "-z", "--no-abbrev", "--no-renames",
+               "--no-ext-diff", "--no-textconv", "--no-color")
+    results: list[Finding] = []
+    if args == ["--cached"]:
+        for role in ("AUTHOR", "COMMITTER"):
+            identity = _git(repo, "var", f"GIT_{role}_IDENT").decode("utf-8", "replace")
+            results.extend(scan_text(identity, f"<{role.lower()}>", rules, allow_inline=False))
+        raw = _git(repo, "diff", "--cached", *options, "--")
+        return results + _scan_changes(repo, raw, rules)
+
+    if args == ["--history"]:
+        if _git(repo, "rev-parse", "--is-shallow-repository").strip() != b"false":
+            raise ValueError("Full history unavailable")
+        revision = "HEAD"
+    elif len(args) == 1 and re.fullmatch(r"(?!-)\S+(?<!\.)\.\.(?![.-])\S+", args[0]):
+        revision = args[0]
+    else:
+        raise ValueError("Expected a two-dot commit range")
+    commits = _git(repo, "rev-list", "--end-of-options", revision, "--").decode("ascii").splitlines()
+    for commit in commits:
+        # A net diff would miss both metadata and secrets removed in later commits.
+        record = _git(repo, "show", "--format=%an%n%ae%n%cn%n%ce%n%B%x00", "--no-show-signature",
+                      "--root", "--diff-merges=first-parent", *options, commit, "--")
+        metadata, raw = record.split(b"\0", 1)
+        results.extend(scan_text(metadata.decode("utf-8", "replace"), f"<commit {commit[:12]}>",
+                                 rules, allow_inline=False))
+        results.extend(_scan_changes(repo, raw.lstrip(b"\0\n"), rules))
+    return results
+
+
+def _scan_inputs(args: argparse.Namespace, rules: list[Rule]) -> list[Finding]:
+    if args.text:
+        return scan_text(sys.stdin.read(), "<stdin>", rules, allow_inline=False)
+    if args.git_range is not None and args.git_range.startswith("-"):
+        raise ValueError("Invalid commit range")
+    if args.staged or args.history or args.git_range is not None:
+        revision = "--cached" if args.staged else "--history" if args.history else args.git_range
+        return scan_git_diff(pathlib.Path(args.repo), [revision], rules)
     findings: list[Finding] = []
-    cur_file = "<diff>"
-    cur_line = 0
-    for raw in proc.stdout.splitlines():
-        if raw.startswith("+++ b/"):
-            cur_file = raw[6:]
-            continue
-        if raw.startswith("@@ "):
-            m = re.search(r"\+(\d+)", raw)
-            cur_line = int(m.group(1)) if m else 0
-            continue
-        if raw.startswith("+") and not raw.startswith("+++"):
-            added = raw[1:]
-            for f in scan_text(added, cur_file, extra_rules):
-                findings.append(
-                    Finding(
-                        path=cur_file,
-                        line=cur_line,
-                        rule_id=f.rule_id,
-                        severity=f.severity,
-                        description=f.description,
-                    )
-                )
-            cur_line += 1
+    for value in args.paths:
+        root = pathlib.Path(value)
+        for path in iter_files([root]):
+            name = path.name if path == root else path.relative_to(root).as_posix()
+            findings.extend(scan_file(path, rules, name=name))
     return findings
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="Files or directories to scan")
-    ap.add_argument("--staged", action="store_true", help="Scan staged git diff additions")
-    ap.add_argument("--git-range", metavar="RANGE", help="Scan git diff additions for RANGE (e.g. upstream/main..HEAD)")
-    ap.add_argument("--repo", default=".", help="Repository path for --staged / --git-range")
+    ap.add_argument("--staged", action="store_true", help="Scan staged additions and current Git identities")
+    ap.add_argument("--git-range", metavar="BASE..TIP", help="Scan each outgoing commit, including metadata")
+    ap.add_argument("--history", action="store_true", help="Scan every commit reachable from HEAD before a first push")
+    ap.add_argument("--repo", default=".", help="Repository path for Git scans")
     ap.add_argument("--text", action="store_true", help="Scan text from stdin (e.g. draft PR or issue body)")
     ap.add_argument("--terms-file", type=pathlib.Path, help="Newline-separated private terms denylist (or OSS_PRIVACY_TERMS)")
     ap.add_argument("--config", type=pathlib.Path, help="JSON config file with custom rules/terms (or OSS_PRIVACY_CONFIG)")
     ap.add_argument("--json", action="store_true", help="Output JSON report")
     args = ap.parse_args(argv)
 
-    extra: list[Rule] = []
-    terms_path = args.terms_file or (pathlib.Path(os.environ["OSS_PRIVACY_TERMS"]) if os.environ.get("OSS_PRIVACY_TERMS") else None)
-    if terms_path:
-        extra.extend(load_terms_file(terms_path))
-    cfg_path = args.config or (pathlib.Path(os.environ["OSS_PRIVACY_CONFIG"]) if os.environ.get("OSS_PRIVACY_CONFIG") else None)
-    if cfg_path:
-        extra.extend(load_config_rules(cfg_path))
+    if sum((bool(args.paths), args.text, args.staged, args.history, args.git_range is not None)) != 1:
+        ap.error("Choose one of paths, --staged, --history, --git-range, or --text")
 
-    findings: list[Finding] = []
-    if args.text:
-        findings.extend(scan_text(sys.stdin.read(), "<stdin>", extra))
-    elif args.staged:
-        findings.extend(scan_git_diff(pathlib.Path(args.repo), ["--cached"], extra))
-    elif args.git_range:
-        findings.extend(scan_git_diff(pathlib.Path(args.repo), [args.git_range], extra))
-    elif args.paths:
-        targets = [pathlib.Path(p) for p in args.paths]
-        for fp in iter_files(targets):
-            findings.extend(scan_file(fp, extra))
-    else:
-        ap.error("Provide paths, --staged, --git-range, or --text")
+    try:
+        extra: list[Rule] = []
+        terms_path = args.terms_file or os.environ.get("OSS_PRIVACY_TERMS")
+        if terms_path:
+            extra.extend(load_terms_file(pathlib.Path(terms_path)))
+        cfg_path = args.config or os.environ.get("OSS_PRIVACY_CONFIG")
+        if cfg_path:
+            extra.extend(load_config_rules(pathlib.Path(cfg_path)))
+        findings = _scan_inputs(args, extra)
+    except (OSError, ValueError, re.error, subprocess.CalledProcessError) as exc:
+        # Exception messages can contain a sensitive path, argument or expression.
+        error = f"Incomplete scan ({type(exc).__name__}). Check inputs, Git history and configuration."
+        if args.json:
+            print(json.dumps({"clean": False, "error": error, "findings": []}))
+        else:
+            print(f"PRIVACY GATE: ERROR — {error}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps({
