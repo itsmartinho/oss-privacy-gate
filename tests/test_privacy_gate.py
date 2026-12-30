@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -105,6 +106,23 @@ class PrivacyGateTests(unittest.TestCase):
             self.assertEqual([(f.line, f.rule_id) for f in privacy_gate.scan_file(path)],
                              [(2, "personal.home_path")])
 
+    def test_malformed_utf16_binary_short_circuit_and_backref_rules(self) -> None:
+        self.assertIn("A", privacy_gate._decode(b"\xff\xfe\x41\x00\xd8"))
+        backref_rule = privacy_gate.Rule("custom.dup", "custom", re.compile(r"\b(secret)\s+\1\b", re.I), "Duplicate token")
+        hits = privacy_gate.scan_text("secret secret", "doc.txt", (backref_rule,))
+        self.assertEqual([h.rule_id for h in hits], ["custom.dup"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            clean_bin = root / "asset.bin"
+            clean_bin.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00" + ("fixture@" + "mail.invalid").encode() * 400)
+            self.assertEqual(privacy_gate.scan_file(clean_bin), [])
+
+            bad_name_bin = root / ("fixture@" + "mail.invalid.bin")
+            bad_name_bin.write_bytes(b"\x00\x01\x02binary")
+            findings = privacy_gate.scan_file(bad_name_bin)
+            self.assertEqual([(f.path, f.rule_id) for f in findings], [("<redacted path>", "personal.email")])
+
 
 class GitGateTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -164,6 +182,21 @@ class GitGateTests(unittest.TestCase):
         self.git("commit", "--allow-empty", "-qm", "fixture@" + "mail.invalid")
         hits = privacy_gate.scan_git_diff(self.root, ["--history"])
         self.assertEqual([f.rule_id for f in hits], ["personal.email"])
+
+    def test_large_binary_blob_empty_range_and_reused_clean_blob_filename(self) -> None:
+        private_email = "fixture@" + "mail.invalid"
+        (self.root / "blob.bin").write_bytes(b"\x00\x01\x02" + private_email.encode() * 400)
+        (self.root / "clean.txt").write_text("clean content\n", encoding="utf-8")
+        self.git("add", "--", "blob.bin", "clean.txt")
+        self.git("commit", "-qm", "add binary and clean text")
+        self.assertEqual(privacy_gate.scan_git_diff(self.root, ["--history"]), [])
+        self.assertEqual(privacy_gate.scan_git_diff(self.root, ["HEAD..HEAD"]), [])
+
+        (self.root / (private_email + ".txt")).write_text("clean content\n", encoding="utf-8")
+        self.git("add", "--", private_email + ".txt")
+        self.git("commit", "-qm", "reuse clean blob with sensitive name")
+        hits = privacy_gate.scan_git_diff(self.root, ["--history"])
+        self.assertEqual([(f.path, f.rule_id) for f in hits], [("<redacted path>", "personal.email")])
 
 
 if __name__ == "__main__":

@@ -25,15 +25,17 @@ import argparse
 import codecs
 import dataclasses
 import difflib
+import functools
 import json
 import os
 import pathlib
 import re
+import secrets
 import subprocess
 import sys
-from typing import Iterable
+from typing import BinaryIO, Iterable
 
-SKIP_DIRS = {
+SKIP_DIRS = frozenset({
     ".git",
     "__pycache__",
     "node_modules",
@@ -44,11 +46,18 @@ SKIP_DIRS = {
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
-}
+})
 
 # Documentation-safe RFC 2606 / RFC 5737 / placeholder values allowed in public docs & tests
 SAFE_EMAIL_DOMAINS = ("example.com", "example.org", "example.net", "users.noreply.github.com")
-SAFE_HOME_USERS = {"user", "username", "example", "demo", "runner", "vscode", "app", "alice", "bob"}
+SAFE_HOME_USERS = frozenset({"user", "username", "example", "demo", "runner", "vscode", "app", "alice", "bob"})
+_BOM_PREFIXES = (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+_BINARY_PROBE_BYTES = 4096
+_BLOB_CACHE_MAX_ENTRIES = 256
+_BLOB_CACHE_MAX_CHARS = 262_144
+_CLEAN_BLOB_CACHE_MAX = 16_384
+_TWO_DOT_RANGE_RE = re.compile(r"(?!-)\S+(?<!\.)\.\.(?![.-])\S+")
+_BACKREF_RE = re.compile(r"\\[1-9]")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -101,6 +110,8 @@ BUILTIN_RULES: tuple[Rule, ...] = (
          "Local workstation/server home directory path"),
 )
 
+_BUILTIN_IDS = frozenset(r.rule_id for r in BUILTIN_RULES)
+
 
 @dataclasses.dataclass
 class Finding:
@@ -109,6 +120,24 @@ class Finding:
     rule_id: str
     severity: str
     description: str
+
+
+@functools.lru_cache(maxsize=16)
+def _compile_prefilter(rules: tuple[Rule, ...]) -> re.Pattern[str] | None:
+    """Build a single combined regex to fast-reject clean texts and lines in C."""
+    if not rules:
+        return None
+    parts: list[str] = []
+    for rule in rules:
+        flags = rule.pattern.flags & ~re.UNICODE
+        pat = rule.pattern.pattern
+        if flags not in (0, re.I) or r"\A" in pat or r"\Z" in pat or _BACKREF_RE.search(pat):
+            return None
+        parts.append(f"(?i:{pat})" if (flags & re.I) else f"(?:{pat})")
+    try:
+        return re.compile("|".join(parts), re.MULTILINE)
+    except re.error:
+        return None
 
 
 def load_terms_file(path: pathlib.Path, *, prefix: str = "custom.term") -> list[Rule]:
@@ -149,7 +178,7 @@ def load_config_rules(path: pathlib.Path) -> list[Rule]:
         if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip()
                 or not isinstance(item.get("pattern"), str) or not item["pattern"]):
             raise ValueError("Invalid custom rule")
-        if item["id"] in {r.rule_id for r in BUILTIN_RULES}:
+        if item["id"] in _BUILTIN_IDS:
             raise ValueError("Custom rules cannot reuse builtin identifiers")
         flags = re.I if item.get("ignore_case", True) else 0
         rules.append(
@@ -181,10 +210,21 @@ def _is_safe_match(rule: Rule, match: re.Match[str]) -> bool:
 
 def scan_text(text: str, source_name: str = "<stdin>", extra_rules: Iterable[Rule] = (),
               *, allow_inline: bool = True) -> list[Finding]:
-    all_rules = (*BUILTIN_RULES, *extra_rules)
+    if not text:
+        return []
+    extra = extra_rules if isinstance(extra_rules, tuple) else tuple(extra_rules)
+    all_rules = BUILTIN_RULES if not extra else (*BUILTIN_RULES, *extra)
+    prefilter = _compile_prefilter(all_rules)
+    if prefilter is not None and not prefilter.search(text):
+        return []
+
     findings: list[Finding] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line:
+            continue
         if allow_inline and "privacy-gate: allow" in line:
+            continue
+        if prefilter is not None and not prefilter.search(line):
             continue
         for rule in all_rules:
             for m in rule.pattern.finditer(line):
@@ -203,12 +243,16 @@ def scan_text(text: str, source_name: str = "<stdin>", extra_rules: Iterable[Rul
     return findings
 
 
+def _is_binary_head(head: bytes) -> bool:
+    return not head.startswith(_BOM_PREFIXES) and b"\x00" in head
+
+
 def _decode(raw: bytes) -> str:
     if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
-        return raw.decode("utf-32")
+        return raw.decode("utf-32", errors="replace")
     if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return raw.decode("utf-16")
-    if b"\x00" in raw[:4096]:
+        return raw.decode("utf-16", errors="replace")
+    if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
         return ""  # binary data
     return raw.decode("utf-8-sig", errors="replace")
 
@@ -219,14 +263,19 @@ def _scan_path(name: str, rules: tuple[Rule, ...]) -> tuple[str, list[Finding]]:
 
 
 def scan_file(path: pathlib.Path, extra_rules: Iterable[Rule] = (), *, name: str | None = None) -> list[Finding]:
-    rules = tuple(extra_rules)
+    rules = extra_rules if isinstance(extra_rules, tuple) else tuple(extra_rules)
     label, hits = _scan_path(name or path.name, rules)
     if path.is_symlink():
         text = os.readlink(path)
     elif not path.is_file():
         raise OSError("Expected a regular file")
     else:
-        text = _decode(path.read_bytes())
+        with path.open("rb") as fh:
+            head = fh.read(_BINARY_PROBE_BYTES)
+            if _is_binary_head(head):
+                return hits
+            raw = head + fh.read() if len(head) == _BINARY_PROBE_BYTES else head
+        text = _decode(raw)
     return hits + scan_text(text, label, rules)
 
 
@@ -240,25 +289,141 @@ def iter_files(targets: list[pathlib.Path]) -> Iterable[pathlib.Path]:
             yield target
         elif target.is_dir():
             for root, dirs, files in os.walk(target, onerror=_walk_error):
-                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-                for d in dirs[:]:
-                    child = pathlib.Path(root) / d
+                root_path = pathlib.Path(root)
+                kept_dirs: list[str] = []
+                for d in sorted(dirs):
+                    if d in SKIP_DIRS:
+                        continue
+                    child = root_path / d
                     if child.is_symlink():
-                        dirs.remove(d)
                         yield child
+                    else:
+                        kept_dirs.append(d)
+                dirs[:] = kept_dirs
                 for filename in sorted(files):
-                    yield pathlib.Path(root) / filename
+                    yield root_path / filename
         else:
             raise OSError("Missing or unsupported scan target")
 
 
 def _git(repo: pathlib.Path, *args: str) -> bytes:
     return subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, check=True,
+        ["git", "-C", str(repo), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=True,
     ).stdout
 
 
-def _scan_changes(repo: pathlib.Path, raw: bytes, rules: tuple[Rule, ...]) -> list[Finding]:
+def _read_exact(stream: BinaryIO, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise ValueError("Truncated Git object stream")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _drain_exact(stream: BinaryIO, size: int) -> None:
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(min(remaining, 65536))
+        if not chunk:
+            raise ValueError("Truncated Git object stream")
+        remaining -= len(chunk)
+
+
+class _GitBlobReader:
+    """Lazy, persistent `git cat-file --batch` reader with bounded caching."""
+
+    def __init__(self, repo: pathlib.Path) -> None:
+        self._repo = repo
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._text_cache: dict[str, str] = {}
+        self.clean_blobs: set[str] = set()
+
+    def __enter__(self) -> _GitBlobReader:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _ensure_started(self) -> subprocess.Popen[bytes]:
+        if self._proc is None:
+            self._proc = subprocess.Popen(
+                ["git", "-C", str(self._repo), "cat-file", "--batch"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        return self._proc
+
+    def read_text(self, oid: str) -> str:
+        cached = self._text_cache.get(oid)
+        if cached is not None:
+            return cached
+        proc = self._ensure_started()
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(f"{oid}\n".encode("ascii"))
+        proc.stdin.flush()
+
+        header = proc.stdout.readline()
+        if not header:
+            raise ValueError("Incomplete Git object stream")
+        parts = header.decode("ascii", errors="replace").strip().split()
+        if len(parts) < 3 or parts[1] != "blob":
+            raise ValueError("Missing or unexpected Git blob")
+        size = int(parts[2])
+
+        if size > _BINARY_PROBE_BYTES:
+            head = _read_exact(proc.stdout, _BINARY_PROBE_BYTES)
+            if _is_binary_head(head):
+                _drain_exact(proc.stdout, size - _BINARY_PROBE_BYTES)
+                text = ""
+            else:
+                text = _decode(head + _read_exact(proc.stdout, size - _BINARY_PROBE_BYTES))
+        else:
+            text = _decode(_read_exact(proc.stdout, size))
+
+        if _read_exact(proc.stdout, 1) != b"\n":
+            raise ValueError("Malformed Git object record")
+
+        if len(text) <= _BLOB_CACHE_MAX_CHARS:
+            if len(self._text_cache) >= _BLOB_CACHE_MAX_ENTRIES:
+                self._text_cache.clear()
+            self._text_cache[oid] = text
+        return text
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+
+def _scan_changes(
+    reader: _GitBlobReader,
+    raw: bytes,
+    rules: tuple[Rule, ...],
+) -> list[Finding]:
     """Use NUL-separated paths and exact blob IDs, independent of diff display options."""
     results: list[Finding] = []
     fields = raw.strip(b"\0").split(b"\0") if raw else []
@@ -272,11 +437,17 @@ def _scan_changes(repo: pathlib.Path, raw: bytes, rules: tuple[Rule, ...]) -> li
         results.extend(hits)
         if mode == "160000":  # submodule, no file content in this repository
             continue
-        new = _decode(_git(repo, "cat-file", "blob", after))
+        if after in reader.clean_blobs:
+            continue
+        new = reader.read_text(after)
         additions = scan_text(new, name, rules)
-        if additions and before.strip("0"):
-            old = _decode(_git(repo, "cat-file", "blob", before))
-            matcher = difflib.SequenceMatcher(None, old.splitlines(), new.splitlines())
+        if not additions:
+            if len(reader.clean_blobs) < _CLEAN_BLOB_CACHE_MAX:
+                reader.clean_blobs.add(after)
+            continue
+        if before.strip("0"):
+            old = reader.read_text(before)
+            matcher = difflib.SequenceMatcher(None, old.splitlines(), new.splitlines(), autojunk=False)
             unchanged = {n for _, start, size in matcher.get_matching_blocks()
                          for n in range(start + 1, start + size + 1)}
             additions = [f for f in additions if f.line not in unchanged]
@@ -285,38 +456,51 @@ def _scan_changes(repo: pathlib.Path, raw: bytes, rules: tuple[Rule, ...]) -> li
 
 
 def scan_git_diff(repo: pathlib.Path, args: list[str], extra_rules: Iterable[Rule] = ()) -> list[Finding]:
-    rules = tuple(extra_rules)
+    rules = extra_rules if isinstance(extra_rules, tuple) else tuple(extra_rules)
     options = ("--raw", "-z", "--no-abbrev", "--no-renames",
                "--no-ext-diff", "--no-textconv", "--no-color")
     results: list[Finding] = []
-    if args == ["--cached"]:
-        for role in ("AUTHOR", "COMMITTER"):
-            identity = _git(repo, "var", f"GIT_{role}_IDENT").decode("utf-8", "replace")
-            results.extend(scan_text(identity, f"<{role.lower()}>", rules, allow_inline=False))
-        raw = _git(repo, "diff", "--cached", *options, "--")
-        return results + _scan_changes(repo, raw, rules)
+    with _GitBlobReader(repo) as reader:
+        if args == ["--cached"]:
+            for role in ("AUTHOR", "COMMITTER"):
+                identity = _git(repo, "var", f"GIT_{role}_IDENT").decode("utf-8", "replace")
+                results.extend(scan_text(identity, f"<{role.lower()}>", rules, allow_inline=False))
+            raw = _git(repo, "diff", "--cached", *options, "--")
+            return results + _scan_changes(reader, raw, rules)
 
-    if args == ["--history"]:
-        if _git(repo, "rev-parse", "--is-shallow-repository").strip() != b"false":
-            raise ValueError("Full history unavailable")
-        revision = "HEAD"
-    elif len(args) == 1 and re.fullmatch(r"(?!-)\S+(?<!\.)\.\.(?![.-])\S+", args[0]):
-        revision = args[0]
-    else:
-        raise ValueError("Expected a two-dot commit range")
-    commits = _git(repo, "rev-list", "--end-of-options", revision, "--").decode("ascii").splitlines()
-    for commit in commits:
-        # A net diff would miss both metadata and secrets removed in later commits.
-        record = _git(repo, "show", "--format=%an%n%ae%n%cn%n%ce%n%B%x00", "--no-show-signature",
-                      "--root", "--diff-merges=first-parent", *options, commit, "--")
-        metadata, raw = record.split(b"\0", 1)
-        results.extend(scan_text(metadata.decode("utf-8", "replace"), f"<commit {commit[:12]}>",
-                                 rules, allow_inline=False))
-        results.extend(_scan_changes(repo, raw.lstrip(b"\0\n"), rules))
+        if args == ["--history"]:
+            if _git(repo, "rev-parse", "--is-shallow-repository").strip() != b"false":
+                raise ValueError("Full history unavailable")
+            revision = "HEAD"
+        elif len(args) == 1 and _TWO_DOT_RANGE_RE.fullmatch(args[0]):
+            revision = args[0]
+        else:
+            raise ValueError("Expected a two-dot commit range")
+
+        # Stream commit metadata and raw diff entries in a single git log invocation.
+        sentinel = f"__OSS_PG_{secrets.token_hex(16)}__"
+        fmt = f"{sentinel}%H%n%an%n%ae%n%cn%n%ce%n%B%x00"
+        log_output = _git(
+            repo, "log", f"--format={fmt}", "--no-show-signature",
+            "--root", "--diff-merges=first-parent", *options,
+            "--end-of-options", revision, "--",
+        )
+        if not log_output:
+            return results
+        chunks = log_output.split(sentinel.encode("ascii"))
+        if chunks[0]:
+            raise ValueError("Unexpected Git log output")
+        for chunk in chunks[1:]:
+            metadata, raw = chunk.split(b"\0", 1)
+            commit_bytes, _, meta_body = metadata.partition(b"\n")
+            commit = commit_bytes.decode("ascii", errors="replace").strip()
+            results.extend(scan_text(meta_body.decode("utf-8", "replace"), f"<commit {commit[:12]}>",
+                                     rules, allow_inline=False))
+            results.extend(_scan_changes(reader, raw.lstrip(b"\0\n"), rules))
     return results
 
 
-def _scan_inputs(args: argparse.Namespace, rules: list[Rule]) -> list[Finding]:
+def _scan_inputs(args: argparse.Namespace, rules: tuple[Rule, ...]) -> list[Finding]:
     if args.text:
         return scan_text(sys.stdin.read(), "<stdin>", rules, allow_inline=False)
     if args.git_range is not None and args.git_range.startswith("-"):
@@ -357,7 +541,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path = args.config or os.environ.get("OSS_PRIVACY_CONFIG")
         if cfg_path:
             extra.extend(load_config_rules(pathlib.Path(cfg_path)))
-        findings = _scan_inputs(args, extra)
+        findings = _scan_inputs(args, tuple(extra))
     except (OSError, ValueError, re.error, subprocess.CalledProcessError) as exc:
         # Exception messages can contain a sensitive path, argument or expression.
         error = f"Incomplete scan ({type(exc).__name__}). Check inputs, Git history and configuration."
